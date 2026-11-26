@@ -1,0 +1,428 @@
+Relatório - T2 INF 1316
+Adicionando Gerenciamento de Memória Virtual ao Simulador de Processos do T1
+
+Davi Teixeira 2510420
+Charbel Janos 2510373
+
+
+1. PROGRAMAS QUE FAZEM PARTE DO TRABALHO
+
+kernelSim.c          Núcleo simulado. Cria os demais processos, escalona A1..A5 em
+                     Round-Robin com SIGSTOP/SIGCONT, trata as interrupções IRQ0..IRQ3 e
+                     as chamadas syscall(Dx, op) e access(mem, op), salva e restaura o
+                     contexto e mostra o estado completo com Ctrl+Z.
+
+memoria.c / .h       Gerente de memória virtual, um módulo encapsulado usado pelo
+                     KernelSim: RAM[32], RAM_free[32], as tabelas de página TP de cada
+                     processo, a fila do disco de swap (Sw_Queue) e os dois algoritmos de
+                     substituição, local_substitute() e global_substitute().
+
+interControllerSim.c Controlador de interrupções. A cada tick (500 ms) gera IRQ0 (sempre),
+                     IRQ1 (10%), IRQ2 (5%) e IRQ3 (50%).
+
+app.c                Código dos processos de aplicação. O Makefile compila este único
+                     fonte cinco vezes (-DID=1..5), gerando os executáveis a1..a5.
+
+constants.h          Constantes, a struct Msg (protocolo entre os processos), os
+                     "registradores" de cada Ax e a função que sorteia o que cada Ax
+                     faz em uma iteração.
+
+comparador.c         Programa de teste: executa a mesma carga de trabalho com os dois
+                     algoritmos, usando o próprio memoria.c, e compara os page faults
+                     (seção 11).
+
+Makefile             make (compila tudo), make run, make demo (execução curta),
+                     make comparar e make clean.
+
+
+2. COMO COMPILAR E EXECUTAR
+
+    make
+    ./kernelSim [local|global] [MAX] [tick_ms]
+
+    exemplos:  ./kernelSim global           (MAX = 5000, tick = 500 ms)
+               ./kernelSim local 200 100    (execução curta)
+
+Durante a execução:
+- Ctrl+Z pausa a simulação inteira e mostra o estado;
+- outro Ctrl+Z retoma a simulação do ponto em que parou;
+- Ctrl+C encerra liberando todos os recursos.
+
+    make comparar      compara os algoritmos local e global (seção 11)
+
+
+3. RELAÇÃO COM OS LABORATÓRIOS
+
+O trabalho usa apenas os mecanismos vistos nos laboratórios:
+
+Lab 1 (fork/exec)    fork() cria A1..A5 e o InterControllerSim; execl() carrega cada
+                     programa passando os descritores e parâmetros como argumentos de
+                     linha de comando; waitpid() acompanha os filhos.
+Lab 2 (shmem)        shmget/shmat/shmdt/shmctl: área compartilhada com os
+                     "registradores" (PC e mem) de cada Ax, usada na troca de contexto.
+Lab 3 (sinais)       kill() com SIGSTOP/SIGCONT para escalonar; signal() para tratar
+                     SIGTSTP (Ctrl+Z) e SIGINT (Ctrl+C); SIG_IGN nos filhos (o slide
+                     "Tratamento de sinais após fork()/exec" mostra que um sinal ignorado
+                     continua ignorado após o exec); raise() e pause().
+Lab 4 (pipes)        pipe(), read(), write() e close(): um pipe de mensagens
+                     (Ax e InterController -> kernel) e um pipe de resposta por Ax.
+Lab 10 (cache)       a gerência de memória segue a mesma lógica de um cache:
+                     acerto/falta, substituição quando está cheio e write-back da página
+                     modificada (bit M) antes de reaproveitar o quadro.
+
+
+4. ARQUITETURA GERAL E O QUE FOI REAPROVEITADO DO T1
+
+Mantivemos a arquitetura do T1:
+- O KernelSim é o pai de todos (fork + execl).
+- Um único pipe de entrada recebe as mensagens dos processos de aplicação e do
+  InterControllerSim, e só o kernel lê dele. Cada mensagem é uma struct Msg de 40 bytes
+  (menor que PIPE_BUF), então as escritas são atômicas e mensagens de processos
+  diferentes não se misturam.
+- Cada Ax tem um pipe de resposta próprio. Como o slide do Lab 4 observa, num pipe com
+  vários leitores não dá para direcionar o dado a um leitor específico.
+- A memória compartilhada guarda o PC e o mem de cada Ax.
+
+O que mudou em relação ao T1:
+- São 5 processos de aplicação (A1..A5). Os pipes entre pares deram lugar aos
+  dispositivos D1 e D2: syscall(Dx, R/W/X) bloqueia o processo na fila de Dx, que é
+  liberada em ordem FCFS pela IRQ1 (D1) ou pela IRQ2 (D2).
+- Nova chamada access(mem, op), tratada pelo gerente de memória.
+- Nova interrupção IRQ3 (disco de swap).
+- A fila de prontos virou uma fila FIFO (Round-Robin clássico).
+- O kernel confirma que o processo parou (waitpid com a opção WUNTRACED) antes de
+  salvar o contexto.
+- Toda a gerência de memória ficou isolada no módulo memoria.c (seção 8).
+- Um único fonte (app.c) gera os cinco processos de aplicação.
+
+
+5. PROCESSOS DE APLICAÇÃO (A1..A5)
+
+Antes do laço, o processo acessa uma página inicial sorteada (paginação por demanda).
+Depois executa exatamente MAX iterações. Em cada uma:
+
+    PC++
+    dorme meio tick
+    com 30% de chance: escolhe uma nova página mem em 0..15 (diferente da atual),
+        com operação R se mem for ímpar e W se for par (como no enunciado),
+        e faz access(mem, op)
+    com 14% de chance (d = rand()%100+1 < 15): syscall(Dx, op), com
+        Dx = D1 se d for ímpar e D2 se for par;
+        op = R se d%3==1, W se d%3==2 e X se d%3==0
+    dorme meio tick
+
+Corrigimos três detalhes do pseudocódigo do enunciado:
+- "m = rand()%100 < 30" atribuía a m o resultado da comparação;
+- "d % 3 == 1" aparecia duas vezes, e a escrita nunca ocorreria;
+- a página inicial usava rand()%15, que nunca sorteia a página 15.
+
+access() e syscall() são chamadas de sistema simuladas: o processo escreve uma Msg no
+pipe do kernel e fica bloqueado lendo o seu pipe de resposta.
+
+Cada Ax chama srand(2026 + 100 x ID). Assim cada processo faz sempre a mesma sequência
+de acessos, tanto com o algoritmo local quanto com o global, o que torna a comparação
+justa.
+
+
+6. INTERCONTROLLERSIM
+
+A cada tick (500 ms) envia ao kernel uma Msg do tipo IRQ com irq[0] = 1 (time slice) e
+irq[1], irq[2] e irq[3] sorteados com probabilidades de 10%, 5% e 50%.
+
+
+7. KERNELSIM: ESCALONAMENTO, SYSCALLS E INTERRUPÇÕES
+
+Para cada processo o kernel mantém um PCB com: estado, PC, mem, dispositivo e operação
+da chamada pendente, página do page fault e quantas vezes o processo acessou D1 e D2
+com cada operação. Mantém também a fila de prontos e as filas de D1 e D2.
+
+O laço principal lê uma mensagem por vez do pipe e a trata:
+
+- IRQ1 / IRQ2: retiram o primeiro processo da fila de D1 / D2, respondem a ele e o
+  colocam na fila de prontos. Fila vazia: a interrupção é perdida.
+- IRQ3: repassada ao gerente de memória (seção 8.3).
+- IRQ0: zera os bits R das páginas (interrupção de relógio, usada pelo NRU). Se houver
+  outro processo pronto, tira o atual da CPU (SIGSTOP), coloca-o no fim da fila de
+  prontos e entrega a CPU ao primeiro da fila (SIGCONT). Se ninguém mais estiver pronto,
+  o mesmo processo continua.
+- syscall(Dx, op): o processo é parado (SIGSTOP), fica BLOQUEADO e entra no fim da fila
+  FCFS de Dx; outro processo recebe a CPU.
+- access(mem, op): seção 8.2.
+- FIM: o processo passa a TERMINADO e seus quadros voltam para RAM_free.
+
+As IRQ1..IRQ3 de um tick são tratadas antes da IRQ0, para que os processos recém
+desbloqueados já entrem na fila de prontos antes da troca de processo.
+
+
+8. GERENTE DE MEMÓRIA VIRTUAL (memoria.c)
+
+8.1 Estruturas
+
+Todas as estruturas são static dentro de memoria.c; o kernel só as acessa pelas funções
+de memoria.h (encapsulamento).
+
+- RAM[32]: para cada quadro, o processo dono, a página virtual e um bit "em trânsito".
+  O bit indica que o quadro já foi reservado para uma página que ainda está sendo
+  trazida do swap.
+- RAM_free[32]: 1 se o quadro está livre.
+- TP[5][16]: a tabela de páginas de cada processo. Cada entrada tem:
+    valid       se a página está na RAM;
+    frame       o índice do quadro em RAM[];
+    modify      o bit M: 1 se a página foi escrita (access com W) desde que foi
+                carregada. É ligado tanto no carregamento quanto num acerto com W, como
+                faz uma MMU real, porque uma página só precisa ser gravada no swap se foi
+                escrita enquanto estava na RAM;
+    when        o PC de Ax no access() mais recente a essa página;
+    referenced  o bit R: 1 se a página foi acessada desde a última IRQ0;
+    instante    o relógio lógico global do acesso mais recente (desempate do algoritmo
+                global, ver 8.4).
+- Sw_Queue: fila FCFS dos pedidos de page fault. Cada pedido guarda o processo, a
+  página, o quadro reservado (zz), a operação, o PC e o contador de espera. Como um
+  processo com page fault fica bloqueado, há no máximo 5 pedidos ao mesmo tempo.
+- Estatísticas por processo: acessos, acertos e page faults. Os page faults são
+  separados em: com quadro livre, com vítima limpa (1 IRQ3) e com vítima suja (2 IRQ3).
+
+8.2 Fluxo de um access(mem, op)
+
+1. O kernel para Ax (SIGSTOP) e chama mem_acessar(Ax, mem, op, PC).
+2. Se TPx[mem].valid == 1 (acerto), atualiza when, R e, se op == W, M. O kernel
+   responde e devolve a CPU a Ax (SIGCONT), que continua a sua fatia de tempo.
+3. Senão, é um PAGE FAULT, que é contabilizado:
+   a. Se há quadro livre em RAM_free (na política local, desde que Ax ainda esteja
+      abaixo da sua cota), o quadro é atribuído a TPx[mem], a página fica válida e Ax é
+      liberado imediatamente (SIGCONT), como pede o passo 4a do enunciado.
+   b. Senão, chama substitute(Ax), que devolve o quadro zz a ser sobrescrito.
+   c. A página vítima é invalidada na TP do seu dono (valid = 0, frame = -1), e o bit M
+      dela é guardado no pedido. TPx[mem].frame recebe zz, ainda com valid = 0, e o
+      quadro fica "em trânsito", para que nenhum outro page fault escolha o mesmo
+      quadro.
+   d. O pedido (Ax, mem, zz) entra no fim da Sw_Queue com contador = 1 se a vítima
+      estava suja, ou 0 se estava limpa. Ax fica BLOQUEADO em SWAP e outro processo
+      recebe a CPU.
+
+8.3 Sw_Queue e IRQ3: página limpa x página suja
+
+A cada IRQ3, o primeiro pedido da Sw_Queue é retirado:
+
+- contador > 0 (vítima suja): esta IRQ3 representa o fim da gravação da página vítima no
+  swap. O contador é decrementado e o pedido volta para o FIM da Sw_Queue, esperando mais
+  uma IRQ3 (a leitura da página nova).
+- contador == 0: a página foi lida do swap para RAM[zz]. TPx[mem] fica válida
+  (valid = 1, frame = zz, M conforme a operação, when = PC do access), o quadro deixa de
+  estar em trânsito e o kernel desbloqueia Ax (resposta e fila de prontos).
+- Sw_Queue vazia: a IRQ3 é perdida.
+
+Assim, substituir uma página limpa custa 1 IRQ3 e substituir uma suja custa 2 IRQ3. O
+pedido "sujo" ainda volta para o fim da fila e espera também a vez dos outros, exatamente
+como no exemplo A1.m3 / RAM[1] da Figura 1 do enunciado. É o mesmo princípio do
+write-back do Lab 10: o dado modificado precisa ser persistido antes de o espaço ser
+reaproveitado.
+
+8.4 Algoritmos de substituição
+
+Implementamos o NRU (Not Recently Used), o algoritmo da aula que usa explicitamente os
+bits R e M. As páginas são divididas em quatro classes, da melhor para a pior vítima:
+
+    classe 0: R=0, M=0   (não usada recentemente, limpa)    <- melhor vítima
+    classe 1: R=0, M=1   (não usada recentemente, suja)
+    classe 2: R=1, M=0   (usada recentemente, limpa)
+    classe 3: R=1, M=1   (usada recentemente, suja)         <- pior vítima
+
+O bit R é zerado a cada IRQ0 (interrupção de relógio), como no NRU clássico. Escolhe-se
+uma página da menor classe não vazia; em caso de empate, a usada há mais tempo (LRU). O
+uso do bit M faz o algoritmo preferir vítimas limpas (1 IRQ3) às sujas (2 IRQ3).
+
+As duas versões usam o mesmo critério e mudam só o conjunto de quadros candidatos:
+
+- int local_substitute(int proc): só os quadros com páginas do próprio Ax. O desempate
+  LRU usa o campo when (o PC do processo), que é comparável dentro de um mesmo processo.
+- int global_substitute(int proc): qualquer quadro da RAM, de qualquer processo; um
+  processo pode "roubar" quadros de outro. O desempate usa o relógio lógico global
+  (instante), porque PCs de processos diferentes não são comparáveis entre si.
+
+Quadros em trânsito nunca são candidatos.
+
+Chaveamento: o primeiro argumento do kernelSim (local ou global) é passado a
+mem_inicializar(), que aponta o ponteiro de função substitute para local_substitute()
+ou para global_substitute(). É o mesmo recurso de ponteiro para função usado com
+signal() no Lab 3. O resto do código chama sempre substitute().
+
+8.5 Alocação de quadros na política local
+
+Uma política local só faz sentido se cada processo tiver quadros próprios. Se a RAM
+fosse ocupada livremente, um processo poderia sofrer um page fault com a RAM cheia e
+nenhum quadro seu, e não teria o que substituir.
+
+Por isso usamos alocação igualitária: os 32 quadros são divididos entre os processos
+ativos (32/5 -> cotas 7, 7, 6, 6, 6). Um processo usa quadros livres enquanto está abaixo
+da cota; ao atingi-la, passa a substituir apenas as próprias páginas.
+
+Como a soma das cotas é exatamente 32, quando a RAM está cheia todos estão na cota, e
+local_substitute() sempre encontra uma vítima. Quando um processo termina, seus quadros
+voltam para RAM_free e as cotas são recalculadas entre os que restam (32/4 = 8, e assim
+por diante; as cotas nunca diminuem). Na política global não há cotas.
+
+
+9. TROCA DE CONTEXTO
+
+O contexto de Ax é formado por:
+- o PC;
+- a página mem;
+- se Ax estiver bloqueado, os parâmetros da chamada pendente: dispositivo, operação
+  R/W/X e página do page fault.
+
+PC e mem ficam na memória compartilhada ("registradores", Lab 2), e o próprio Ax trabalha
+sobre eles. Para tirar Ax da CPU, o kernel envia SIGSTOP, espera com
+waitpid(pid, &status, WUNTRACED) até o processo estar de fato parado e então copia PC e
+mem para o PCB. Para devolver a CPU, copia o PCB de volta para os registradores e só
+então envia SIGCONT.
+
+A espera é importante porque o sinal é uma notificação assíncrona (Lab 3): sem ela, o
+kernel poderia salvar um PC que o processo ainda iria alterar. Restaurar esse valor
+desatualizado faria o processo repetir iterações. Com a espera, cada Ax executa
+exatamente MAX iterações.
+
+Os parâmetros da chamada pendente ficam no PCB enquanto o processo está bloqueado. Eles
+são usados para liberar o processo na fila certa e para exibir o estado.
+
+
+10. VISUALIZAÇÃO DO ESTADO (CTRL+Z)
+
+O Ctrl+Z envia SIGTSTP para todos os processos do terminal (Lab 3). Antes do execl, cada
+filho faz signal(SIGTSTP, SIG_IGN) e signal(SIGINT, SIG_IGN); como um sinal ignorado
+continua ignorado após o exec, só o kernel reage ao Ctrl+Z e ao Ctrl+C. Quem para e
+retoma os Ax é sempre o kernel.
+
+O tratador do kernel só marca uma flag. No laço principal, o kernel então:
+1. para o InterControllerSim e o processo em execução (SIGSTOP);
+2. imprime o estado;
+3. espera com pause() até o próximo Ctrl+Z, e então retoma tudo (SIGCONT) do ponto em
+   que parou.
+
+O estado mostra:
+- Para cada A1..A5:
+  - estado (PRONTO, EXECUTANDO, BLOQUEADO ou TERMINADO), PC e última página acessada
+    (mem);
+  - se bloqueado: em qual dispositivo (D1, D2 ou SWAP), com qual operação e em que
+    posição da fila;
+  - quantas vezes acessou D1 e D2 com cada operação R/W/X.
+- Gerência de memória por processo: número de access(), acertos e page faults, estes
+  separados em: com quadro livre, com 1 IRQ3 e com 2 IRQ3 (os que primeiro tiveram de
+  salvar o conteúdo de RAM[zz]).
+- O total de page faults e quantos deles precisaram de 2 IRQ3.
+- As filas de prontos, D1, D2 e Sw_Queue; na Sw_Queue, com o quadro reservado e quantas
+  IRQ3 ainda faltam para cada pedido.
+- O mapa da RAM (dono, página e bits M e R de cada quadro) e o vetor RAM_free.
+- A tabela de páginas completa de cada processo (valid, frame, M, R e when) e, na
+  política local, a cota de cada processo.
+
+O mesmo relatório é impresso ao fim da simulação.
+
+
+11. COMPARAÇÃO ENTRE OS ALGORITMOS LOCAL E GLOBAL
+
+11.1 Metodologia
+
+Para que a comparação seja justa, os dois algoritmos foram executados com a mesma carga
+de trabalho. Para cada semente, o comparador primeiro gera, com srand/rand, a sequência
+de acessos de cada um dos 5 processos, exatamente como os processos A1..A5 a geram.
+Depois executa essa mesma sequência com o algoritmo local e com o global. A única
+diferença entre as duas execuções é a política de substituição.
+
+O comparador (make comparar) usa o mesmo módulo memoria.c do KernelSim, mas sem
+processos Unix, o que torna o resultado determinístico e reprodutível. A execução é
+Round-Robin com uma iteração por fatia; o bit R é zerado ao fim de cada fatia e cada
+page fault é concluído com as IRQ3 necessárias. Foram 10 sementes (2026 a 2035) e
+MAX = 1000 iterações por processo, o que dá cerca de 1500 chamadas access() por
+execução.
+
+11.2 Resultados (média das 10 sementes, MAX = 1000)
+
+                                     LOCAL       GLOBAL     GLOBAL x LOCAL
+    page faults                      964,1        936,9         -2,8%
+      com quadro livre                32,0         32,0
+      com 1 IRQ3 (vítima limpa)      710,0        737,8
+      com 2 IRQ3 (vítima suja)       222,1        167,1        -24,8%
+    taxa de page faults              64,2%        62,4%
+    IRQ3 necessárias (limpa+2*suja) 1154,2       1072,0         -7,1%
+
+O resultado se repete semente a semente: nas 10 sementes o global teve menos page faults
+e menos faults com página suja que o local.
+
+Page faults por processo (média das 10 sementes):
+
+               A1      A2      A3      A4      A5
+    LOCAL    184,8   179,3   206,8   198,5   194,7
+    GLOBAL   192,1   184,0   190,8   184,8   185,2
+
+(cotas da política local: A1 e A2 = 7 quadros; A3, A4 e A5 = 6 quadros)
+
+11.3 Análise
+
+1) Os números batem com o esperado em teoria. A carga não tem localidade: cada nova
+   página é sorteada entre as 15 diferentes da atual. Um processo com k quadros (um deles
+   ocupado pela página atual) acerta com probabilidade de cerca de (k-1)/15. Com as cotas
+   locais 7, 7, 6, 6, 6, a taxa de faults esperada é
+
+      (2 x (1 - 6/15) + 3 x (1 - 5/15)) / 5 = 64,0%,
+
+   e a medida foi 64,2%. Sem localidade, nenhum algoritmo consegue "prever" o próximo
+   acesso. A diferença entre as políticas vem de quantos quadros cada processo consegue
+   usar e de quais páginas são expulsas.
+
+2) O global teve 2,8% menos page faults. Na política global os quadros vão para quem está
+   pedindo páginas no momento. Na local a divisão é fixa, e um quadro "sobrando" na cota
+   de um processo não pode ajudar outro.
+
+3) O global teve 24,8% menos faults com página suja e, por isso, 7,1% menos IRQ3, ou
+   seja, menos tempo bloqueado esperando o swap. É o efeito do bit M combinado com o
+   alcance de cada política. Metade das páginas (as pares) é escrita, e o NRU prefere
+   vítimas limpas. Na política local, o processo só pode escolher entre os seus 6 ou 7
+   quadros, que muitas vezes estão todos sujos, e aí é obrigado a expulsar uma página
+   suja. Na global, a escolha é entre os 32 quadros, e quase sempre existe alguma página
+   limpa, de qualquer processo, para ser a vítima.
+
+4) Justiça entre os processos. Na política local, o número de page faults depende da
+   cota: A3, A4 e A5, com um quadro a menos, tiveram em média cerca de 10% mais page
+   faults (200,0 contra 182,1 de A1 e A2). Na global, a distribuição ficou mais
+   equilibrada (184 a 192), porque os quadros se redistribuem conforme a necessidade.
+   Como a carga dos cinco processos é igual (simétrica), o "roubo" de quadros do global
+   não prejudicou ninguém.
+
+5) Os 32 faults com quadro livre são iguais nas duas políticas: correspondem ao
+   preenchimento inicial da RAM.
+
+Conclusão: para esta carga de trabalho, a substituição global foi melhor nas três
+métricas (page faults, faults sujos/IRQ3 e equilíbrio entre os processos). A vantagem da
+local é o isolamento: o comportamento de um processo não afeta a memória dos outros.
+Isso não aparece aqui porque todos os processos têm o mesmo comportamento, mas seria
+importante se um deles acessasse muitas páginas e, na política global, tirasse quadros
+dos demais (thrashing).
+
+
+12. DECISÕES DE PROJETO
+
+- Acerto (passo 3) e page fault com quadro livre (passo 4a): o enunciado pede SIGSTOP e
+  depois SIGCONT. Como não há espera por dispositivo, o processo continua na CPU até o
+  fim da sua fatia. Se já tinha sido preemptado quando o kernel leu o access, continua
+  PRONTO na fila.
+- O access só é feito quando mem muda de valor: a nova página é sorteada até ser
+  diferente da atual.
+- A página vítima é invalidada na TP do dono no momento da escolha (passo 4c), e o
+  quadro fica reservado (em trânsito) até a IRQ3 final.
+- O bit M é ligado em qualquer escrita enquanto a página está na RAM (no carregamento ou
+  num acerto com W).
+- when é atualizado a cada access à página (acerto ou carregamento) com o PC de Ax.
+- Processos que terminam devolvem seus quadros a RAM_free.
+- IRQ1, IRQ2 e IRQ3 que chegam com a fila vazia são perdidas, como no T1.
+- Ctrl+Z pausa e um segundo Ctrl+Z retoma: só o kernel trata SIGTSTP, porque os filhos o
+  ignoram (seção 10).
+
+
+13. ENCERRAMENTO
+
+Cada Ax, ao completar MAX iterações, envia MSG_FIM e termina. O kernel recolhe o processo
+(waitpid) e libera seus quadros. Quando os 5 terminam, o kernel encerra o
+InterControllerSim, imprime o estado final e remove a memória compartilhada
+(shmdt + shmctl IPC_RMID). Ctrl+C e SIGTERM fazem o mesmo encerramento limpo a qualquer
+momento.
